@@ -65,6 +65,25 @@ CREATE TABLE IF NOT EXISTS violations (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS budgets (
+    conference_id INTEGER PRIMARY KEY REFERENCES conferences(id),
+    total_budget INTEGER NOT NULL,
+    direct_price INTEGER NOT NULL,
+    relay_price INTEGER NOT NULL,
+    registered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settlements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conference_id INTEGER NOT NULL REFERENCES conferences(id),
+    slot INTEGER NOT NULL,
+    fee_total INTEGER NOT NULL,
+    lines_json TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    settled_at TEXT NOT NULL,
+    UNIQUE (conference_id, slot)
+);
+CREATE INDEX IF NOT EXISTS idx_settlements_conf
+    ON settlements(conference_id);
 """
 
 
@@ -75,10 +94,14 @@ def _now() -> str:
 def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     path = db_path or DEFAULT_DB_PATH
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(
+        path, timeout=10, isolation_level=None, check_same_thread=False
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # 写锁争用时等待而非立即 SQLITE_BUSY，配合 BEGIN IMMEDIATE 串行化并发结算
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
@@ -89,11 +112,30 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection):
+    """延迟事务（autocommit 连接上显式 BEGIN，保持多语句原子性）。"""
+    conn.execute("BEGIN")
     try:
         yield conn
-        conn.commit()
+        conn.execute("COMMIT")
     except Exception:
-        conn.rollback()
+        conn.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def immediate_transaction(conn: sqlite3.Connection):
+    """立即获取写锁的事务。
+
+    isolation_level=None 时连接默认自动提交、不隐式开事务；这里显式
+    BEGIN IMMEDIATE，让并发结算请求在入口处排队拿写锁，杜绝两个请求
+    同时读到旧余额而把同一份预算花两遍。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
         raise
 
 
@@ -219,3 +261,56 @@ def list_violations(conn: sqlite3.Connection, cid: int) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT * FROM violations WHERE conference_id=? ORDER BY id", (cid,)
     ).fetchall()
+
+
+# ---------- 预算 ----------
+
+def insert_budget(conn: sqlite3.Connection, cid: int, total_budget: int,
+                  direct_price: int, relay_price: int) -> None:
+    with transaction(conn):
+        conn.execute(
+            """INSERT INTO budgets(conference_id, total_budget, direct_price,
+                                   relay_price, registered_at)
+               VALUES (?,?,?,?,?)""",
+            (cid, total_budget, direct_price, relay_price, _now()),
+        )
+
+
+def get_budget(conn: sqlite3.Connection, cid: int) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM budgets WHERE conference_id=?", (cid,)
+    ).fetchone()
+
+
+# ---------- 结算 ----------
+
+def insert_settlement(conn: sqlite3.Connection, cid: int, slot: int,
+                      fee_total: int, lines: list[dict], request_id: str) -> None:
+    conn.execute(
+        """INSERT INTO settlements(conference_id, slot, fee_total, lines_json,
+                                   request_id, settled_at)
+           VALUES (?,?,?,?,?,?)""",
+        (cid, slot, fee_total, json.dumps(lines, ensure_ascii=False),
+         request_id, _now()),
+    )
+
+
+def get_settlement(conn: sqlite3.Connection, cid: int,
+                   slot: int) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM settlements WHERE conference_id=? AND slot=?", (cid, slot)
+    ).fetchone()
+
+
+def list_settlements(conn: sqlite3.Connection, cid: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM settlements WHERE conference_id=? ORDER BY slot", (cid,)
+    ).fetchall()
+
+
+def spent_amount(conn: sqlite3.Connection, cid: int) -> int:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(fee_total), 0) AS s FROM settlements WHERE conference_id=?",
+        (cid,),
+    ).fetchone()
+    return int(row["s"])
