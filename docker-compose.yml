@@ -1,0 +1,15 @@
+services:
+  relay-api:
+    build: .
+    image: relay-scheduling-api:latest
+    container_name: relay-scheduling-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - relay-data:/data
+    environment:
+      RELAY_DB: /data/relay.db
+    restart: unless-stopped
+
+volumes:
+  relay-data:
